@@ -365,7 +365,7 @@ func main() {
 	// allowed. Wrap the agent subtree with the same CORS middleware
 	// (when configured) so OPTIONS preflights return 204 with the
 	// right Allow-* headers before requireAuth rejects them.
-	agentHandler := strategyhttp.RequireAuth(agentPrincipalBridge(agentRuntime))
+	agentHandler := strategyhttp.RequireAuth(nil, agentPrincipalBridge(agentRuntime))
 	if *corsAllowedOrigins != "" {
 		agentHandler = cors.New(*corsAllowedOrigins)(agentHandler)
 	}

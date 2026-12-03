@@ -2,6 +2,8 @@ package http
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -15,6 +17,30 @@ import (
 // does not 401 on a missing tenant-id; the Authorization header alone is
 // enough to authenticate the inbound request.
 const TenantIDHeader = "tenant-id"
+
+// KeyProvisioner resolves or creates the DORA API key belonging to the
+// authenticated user, for bearer-authenticated requests. The middleware
+// substitutes the returned key into the request's auth context so every
+// downstream consumer (strategy runs, backtests, the agent principal
+// bridge) sees an ApiKey-authenticated request.
+type KeyProvisioner interface {
+	// StoredKey returns the user's unsealed DORA API key. found is
+	// false when no key has been stored.
+	StoredKey(ctx context.Context, userID string) (key string, found bool, err error)
+	// ProvisionKey creates a DORA API key for the user, seals it, and
+	// persists it. Returns the plaintext key.
+	ProvisionKey(ctx context.Context, userID string) (string, error)
+}
+
+// APIKeyError carries an HTTP status and a user-facing message for
+// provisioning failures, so requireAuth can render them verbatim
+// instead of guessing a status from the error text.
+type APIKeyError struct {
+	Status  int
+	Message string
+}
+
+func (e *APIKeyError) Error() string { return e.Message }
 
 type doraUserIDContextKey struct{}
 
@@ -36,7 +62,14 @@ type doraUserIDContextKey struct{}
 //
 //	Authorization: ApiKey <key>
 //	Authorization: Bearer <token>
-func requireAuth(resolveUserID func(context.Context) (string, string, error), next http.Handler) http.Handler {
+//
+// Bearer tokens are upgraded to the user's stored or freshly provisioned
+// DORA API key before the request proceeds.
+func requireAuth(
+	resolveUserID func(context.Context) (string, string, error),
+	provisioner KeyProvisioner,
+	next http.Handler,
+) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authHeader := r.Header.Get("Authorization")
 		if authHeader == "" {
@@ -72,6 +105,7 @@ func requireAuth(resolveUserID func(context.Context) (string, string, error), ne
 			writeError(w, http.StatusUnauthorized, "invalid Authorization header: unsupported scheme")
 			return
 		}
+		isBearer := authInfo.BearerToken != ""
 
 		ctx := authctx.WithAuthInfo(r.Context(), authInfo)
 
@@ -89,9 +123,73 @@ func requireAuth(resolveUserID func(context.Context) (string, string, error), ne
 			ctx = authctx.WithAuthInfo(ctx, authInfo)
 		}
 
+		// Bearer requests are upgraded to the user's DORA API key so
+		// downstream consumers (strategy runs, backtests) authenticate
+		// with DORA exactly as they do for ApiKey requests. ApiKey
+		// requests skip this entirely — no DB reads, no extra DORA
+		// calls.
+		if isBearer && provisioner != nil {
+			key, perr := bearerAPIKey(ctx, resolveUserID, provisioner, userID, authInfo.TenantID)
+			if perr != nil {
+				status := http.StatusInternalServerError
+				var apiErr *APIKeyError
+				if errors.As(perr, &apiErr) {
+					status = apiErr.Status
+				}
+				writeError(w, status, perr.Error())
+				return
+			}
+			authInfo.APIKey = key
+			authInfo.BearerToken = ""
+			ctx = authctx.WithAuthInfo(ctx, authInfo)
+		}
+
 		ctx = context.WithValue(ctx, doraUserIDContextKey{}, userID)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// bearerAPIKey returns the DORA API key to substitute for a
+// bearer-authenticated request: the stored key when one exists and still
+// validates against DORA, otherwise a freshly provisioned one. A stored
+// key that Dora rejects (e.g. revoked by the user) is transparently
+// replaced.
+func bearerAPIKey(
+	ctx context.Context,
+	resolveUserID func(context.Context) (string, string, error),
+	provisioner KeyProvisioner,
+	userID, tenantID string,
+) (string, error) {
+	stored, found, err := provisioner.StoredKey(ctx, userID)
+	if err != nil {
+		var apiErr *APIKeyError
+		if errors.As(err, &apiErr) {
+			return "", apiErr
+		}
+		return "", &APIKeyError{
+			Status:  http.StatusInternalServerError,
+			Message: fmt.Sprintf("could not read stored API key: %v", err),
+		}
+	}
+	if found {
+		validateCtx := authctx.WithAuthInfo(ctx, authctx.AuthInfo{APIKey: stored, TenantID: tenantID})
+		if _, _, verr := resolveUserID(validateCtx); verr == nil {
+			return stored, nil
+		}
+		// Stored key rejected by Dora — fall through and provision.
+	}
+	key, err := provisioner.ProvisionKey(ctx, userID)
+	if err != nil {
+		var apiErr *APIKeyError
+		if errors.As(err, &apiErr) {
+			return "", apiErr
+		}
+		return "", &APIKeyError{
+			Status:  http.StatusBadGateway,
+			Message: fmt.Sprintf("could not provision DORA API key: %v", err),
+		}
+	}
+	return key, nil
 }
 
 // doraUserIDFromContext retrieves the DORA user ID stored in ctx by requireAuth.
@@ -106,10 +204,12 @@ func doraUserIDFromContext(ctx context.Context) (string, bool) {
 // /v1/agent in cmd/strategy-server). It resolves the caller via the shared
 // DORAClient, so it performs exactly the same authentication as the
 // strategy routes: Authorization header validation plus a Dora user lookup.
-func RequireAuth(next http.Handler) http.Handler {
+// Pass a non-nil provisioner to upgrade bearer requests to the user's DORA
+// API key; nil keeps the existing bearer passthrough.
+func RequireAuth(provisioner KeyProvisioner, next http.Handler) http.Handler {
 	return requireAuth(func(ctx context.Context) (string, string, error) {
 		return NewDORAClient().GetUserID(ctx)
-	}, next)
+	}, provisioner, next)
 }
 
 // RequireAuthWithResolver is the test-friendly form of RequireAuth: it
@@ -120,9 +220,10 @@ func RequireAuth(next http.Handler) http.Handler {
 // driven end-to-end without hitting Dora.
 func RequireAuthWithResolver(
 	resolveUserID func(context.Context) (string, string, error),
+	provisioner KeyProvisioner,
 	next http.Handler,
 ) http.Handler {
-	return requireAuth(resolveUserID, next)
+	return requireAuth(resolveUserID, provisioner, next)
 }
 
 // DoraUserIDFromContext retrieves the Dora user ID stored in ctx by
