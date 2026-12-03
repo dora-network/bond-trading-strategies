@@ -133,7 +133,9 @@ func (f *fakeProvisioner) ProvisionKey(context.Context, string) (string, error) 
 func credentialAwareResolver(ctx context.Context) (string, string, error) {
 	info, _ := authctx.AuthInfoFromContext(ctx)
 	if info.APIKey == "stale-key" {
-		return "", "", errors.New("unauthorised")
+		// Mirror the live client: DORA credential rejection arrives as
+		// a StatusError with 401.
+		return "", "", &strategyhttp.StatusError{Status: http.StatusUnauthorized, Err: errors.New("unauthorised")}
 	}
 	return "user-1", "tenant-A", nil
 }
@@ -295,5 +297,38 @@ func TestRequireAuth_BearerWithoutProvisionerPassesThrough(t *testing.T) {
 	}
 	if got.BearerToken != "tok-1" || got.APIKey != "" {
 		t.Errorf("AuthInfo: want bearer passthrough, got %+v", got)
+	}
+}
+
+// TestRequireAuth_BearerTransientValidationFailureKeepsStoredKey pins
+// the Copilot-review fix: a stored key whose DORA validation fails for
+// a TRANSIENT reason (429/5xx/transport) must not be replaced — the
+// request fails with 502 and the provisioner is never invoked.
+func TestRequireAuth_BearerTransientValidationFailureKeepsStoredKey(t *testing.T) {
+	t.Parallel()
+	// The initial bearer resolve succeeds; only the stored-key
+	// validation call (ApiKey credentials) fails with a transient 503.
+	resolver := func(ctx context.Context) (string, string, error) {
+		if info, _ := authctx.AuthInfoFromContext(ctx); info.APIKey != "" {
+			return "", "", &strategyhttp.StatusError{Status: http.StatusServiceUnavailable, Err: errors.New("dora unavailable")}
+		}
+		return "user-1", "tenant-A", nil
+	}
+	p := &fakeProvisioner{stored: "valid-key", storedOK: true, provisionKey: "fresh-key"}
+	h := requireAuthWithRecording(t, resolver, p, &authctx.AuthInfo{})
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)
+	req.Header.Set("Authorization", "Bearer tok-1")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status: want 502, got %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "could not validate stored API key") {
+		t.Errorf("body: want validation error message, got %q", rec.Body.String())
+	}
+	if p.provisionCalls != 0 {
+		t.Errorf("ProvisionKey calls: want 0 (stored key must survive transient failures), got %d", p.provisionCalls)
 	}
 }

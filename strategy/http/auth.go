@@ -42,6 +42,19 @@ type APIKeyError struct {
 
 func (e *APIKeyError) Error() string { return e.Message }
 
+// StatusError reports the HTTP status a DORA endpoint returned on a
+// non-2xx response (the message text is unchanged from the plain error
+// it wraps). Callers distinguish credential rejection (401/403) from
+// transient upstream failures via Status.
+type StatusError struct {
+	Status int
+	Err    error
+}
+
+func (e *StatusError) Error() string { return e.Err.Error() }
+
+func (e *StatusError) Unwrap() error { return e.Err }
+
 type doraUserIDContextKey struct{}
 
 // requireAuth is an HTTP middleware that:
@@ -173,8 +186,20 @@ func bearerAPIKey(
 	}
 	if found {
 		validateCtx := authctx.WithAuthInfo(ctx, authctx.AuthInfo{APIKey: stored, TenantID: tenantID})
-		if _, _, verr := resolveUserID(validateCtx); verr == nil {
+		_, _, verr := resolveUserID(validateCtx)
+		if verr == nil {
 			return stored, nil
+		}
+		// Re-provision only on explicit credential rejection (key
+		// revoked in Dora). Transient upstream failures — 429, 5xx,
+		// transport errors — must not replace a possibly-valid stored
+		// key, or every DORA hiccup mints a fresh non-expiring key.
+		var se *StatusError
+		if !errors.As(verr, &se) || (se.Status != http.StatusUnauthorized && se.Status != http.StatusForbidden) {
+			return "", &APIKeyError{
+				Status:  http.StatusBadGateway,
+				Message: fmt.Sprintf("could not validate stored API key: %v", verr),
+			}
 		}
 		// Stored key rejected by Dora — fall through and provision.
 	}

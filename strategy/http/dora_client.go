@@ -204,7 +204,8 @@ func (c *liveDORAClient) GetUserID(ctx context.Context) (string, string, error) 
 
 	if rawResp.StatusCode < http.StatusOK || rawResp.StatusCode >= http.StatusMultipleChoices {
 		body, _ := io.ReadAll(io.LimitReader(rawResp.Body, responsePreviewBytes))
-		return "", "", fmt.Errorf("get user self: status %d: %s", rawResp.StatusCode, strings.TrimSpace(string(body)))
+		err := fmt.Errorf("get user self: status %d: %s", rawResp.StatusCode, strings.TrimSpace(string(body)))
+		return "", "", &StatusError{Status: rawResp.StatusCode, Err: err}
 	}
 
 	var resp struct {
