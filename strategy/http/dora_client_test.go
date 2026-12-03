@@ -3,6 +3,7 @@ package http
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -74,6 +75,54 @@ func TestLiveDORAClientGetUserIDIgnoresUnknownUserFields(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "user-123", got)
 	assert.Equal(t, "tenant-A", tenant)
+}
+
+// TestLiveDORAClientGetUserIDStatusError pins the live-client
+// StatusError conversion the bearer substitution logic depends on:
+// every non-2xx /v1/user/self response must surface as an error that
+// errors.As unwraps to *StatusError carrying the upstream status, so
+// bearerAPIKey can distinguish credential rejection (401/403 →
+// re-provision) from transient failures (429/5xx → fail with 502 and
+// keep the stored key).
+func TestLiveDORAClientGetUserIDStatusError(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		status     int
+		body       string
+		wantStatus int
+	}{
+		{"credential rejection 401", http.StatusUnauthorized, `{"error":"unauthorised"}`, http.StatusUnauthorized},
+		{"credential rejection 403", http.StatusForbidden, `{"error":"forbidden"}`, http.StatusForbidden},
+		{"rate limited 429", http.StatusTooManyRequests, `{"error":"rate limited"}`, http.StatusTooManyRequests},
+		{"upstream 503", http.StatusServiceUnavailable, "upstream down", http.StatusServiceUnavailable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, tc.body, tc.status)
+			}))
+			defer srv.Close()
+
+			cfg := doraclient.NewConfiguration()
+			cfg.Servers = doraclient.ServerConfigurations{{URL: srv.URL, Description: "test"}}
+			client := &liveDORAClient{
+				client:     doraclient.NewAPIClient(cfg),
+				baseURL:    srv.URL,
+				httpClient: srv.Client(),
+			}
+
+			_, _, err := client.GetUserID(authctx.WithAuthInfo(context.Background(), authctx.AuthInfo{
+				APIKey: "test-key",
+			}))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), fmt.Sprintf("status %d", tc.wantStatus))
+			var se *StatusError
+			require.True(t, errors.As(err, &se), "error must unwrap to *StatusError, got %T: %v", err, err)
+			assert.Equal(t, tc.wantStatus, se.Status)
+		})
+	}
 }
 
 func TestLiveDORAClient_SDKCallForwardsTenantID(t *testing.T) {
