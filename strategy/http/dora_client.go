@@ -35,6 +35,10 @@ const (
 	apiKeyPrefix               = "ApiKey"
 	copyTraderPageSize   int32 = 100
 	responsePreviewBytes       = 4096
+
+	// apiKeyLabel is stamped onto DORA API keys this service provisions
+	// for bearer-authenticated users.
+	apiKeyLabel = "bond-trading-strategies"
 )
 
 // tenantTransport is an http.RoundTripper that injects the tenant-id
@@ -220,6 +224,40 @@ func (c *liveDORAClient) GetUserID(ctx context.Context) (string, string, error) 
 	}
 
 	return resp.Data.ID, resp.Data.TenantID, nil
+}
+
+// CreateAPIKey creates a DORA API key for the authenticated user using
+// the request's credentials — intended for bearer-authenticated requests.
+// The key is returned in plaintext exactly once by DORA; callers must
+// seal and persist it immediately.
+func (c *liveDORAClient) CreateAPIKey(ctx context.Context) (string, error) {
+	if c == nil || c.client == nil {
+		return "", errors.New("DORA client is not configured")
+	}
+
+	authCtx, err := c.authContext(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	resp, rawResp, err := c.client.DefaultAPI.
+		CreateAPIKeyForUser(authCtx).
+		CreateAPIKeyRequest(*doraclient.NewCreateAPIKeyRequest(apiKeyLabel)).
+		Execute()
+	if rawResp != nil && rawResp.Body != nil {
+		defer rawResp.Body.Close()
+		if err != nil {
+			body, _ := io.ReadAll(io.LimitReader(rawResp.Body, responsePreviewBytes))
+			return "", fmt.Errorf("create api key: status %d: %s", rawResp.StatusCode, strings.TrimSpace(string(body)))
+		}
+	}
+	if err != nil {
+		return "", fmt.Errorf("create api key: %w", err)
+	}
+	if resp == nil || resp.Data == nil || resp.Data.ApiKey == "" {
+		return "", errors.New("create api key: missing api_key in response")
+	}
+	return resp.Data.ApiKey, nil
 }
 
 // ListCopyTraders returns the DORA users who have allow_copy_trading enabled.

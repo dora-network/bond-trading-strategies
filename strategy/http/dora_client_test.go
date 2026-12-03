@@ -161,6 +161,100 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestLiveDORAClientCreateAPIKey(t *testing.T) {
+	t.Parallel()
+
+	var gotAuth string
+	var gotLabel string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v1/user/apikey", r.URL.Path)
+		assert.Equal(t, http.MethodPost, r.Method)
+		gotAuth = r.Header.Get("Authorization")
+		var body struct {
+			Label string `json:"label"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotLabel = body.Label
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"key_id":  "key-1",
+				"api_key": "new-key",
+				"label":   "bond-trading-strategies",
+			},
+			// metadata is a required property of the SDK's response envelope.
+			"metadata": map[string]any{
+				"status_code": 200,
+				"trace_id":    "trace",
+				"request_id":  "req",
+			},
+		})
+	}))
+	defer srv.Close()
+
+	cfg := doraclient.NewConfiguration()
+	cfg.Servers = doraclient.ServerConfigurations{{URL: srv.URL, Description: "test"}}
+	cfg.HTTPClient = srv.Client()
+	client := &liveDORAClient{client: doraclient.NewAPIClient(cfg), baseURL: srv.URL, httpClient: srv.Client()}
+
+	key, err := client.CreateAPIKey(authctx.WithAuthInfo(context.Background(), authctx.AuthInfo{BearerToken: "tok-1"}))
+	require.NoError(t, err)
+	assert.Equal(t, "new-key", key)
+	assert.Equal(t, "Bearer tok-1", gotAuth)
+	assert.Equal(t, "bond-trading-strategies", gotLabel)
+}
+
+func TestLiveDORAClientCreateAPIKeySurfacesUpstreamError(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	cfg := doraclient.NewConfiguration()
+	cfg.Servers = doraclient.ServerConfigurations{{URL: srv.URL, Description: "test"}}
+	cfg.HTTPClient = srv.Client()
+	client := &liveDORAClient{client: doraclient.NewAPIClient(cfg), baseURL: srv.URL, httpClient: srv.Client()}
+
+	_, err := client.CreateAPIKey(authctx.WithAuthInfo(context.Background(), authctx.AuthInfo{BearerToken: "tok-1"}))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "create api key")
+	assert.Contains(t, err.Error(), "status 500")
+	// DORA's failure reason must survive into the error text.
+	assert.Contains(t, err.Error(), "boom")
+}
+
+func TestLiveDORAClientCreateAPIKeyRejectsMissingAPIKey(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"key_id":  "k-1",
+				"api_key": "",
+				"label":   "bond-trading-strategies",
+			},
+			"metadata": map[string]any{
+				"status_code": 200,
+				"trace_id":    "trace",
+				"request_id":  "req",
+			},
+		})
+	}))
+	defer srv.Close()
+
+	cfg := doraclient.NewConfiguration()
+	cfg.Servers = doraclient.ServerConfigurations{{URL: srv.URL, Description: "test"}}
+	cfg.HTTPClient = srv.Client()
+	client := &liveDORAClient{client: doraclient.NewAPIClient(cfg), baseURL: srv.URL, httpClient: srv.Client()}
+
+	_, err := client.CreateAPIKey(authctx.WithAuthInfo(context.Background(), authctx.AuthInfo{BearerToken: "tok-1"}))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "missing api_key in response")
+}
+
 func TestLiveDORAClient_ListCopyTraders(t *testing.T) {
 	fullPageTraders := func(prefix string) []doraclient.CopyTrader {
 		traders := make([]doraclient.CopyTrader, 0, int(copyTraderPageSize))
