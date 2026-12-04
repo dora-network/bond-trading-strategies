@@ -57,7 +57,7 @@ func TestIntegration_AgentMountOrderPassesBothRateLimiters(t *testing.T) {
 	}
 
 	srv := httptest.NewServer(hostRL.Middleware(counting(
-		strategyhttp.RequireAuthWithResolver(resolveUserID, agentPrincipalBridge(ts.runtime)))))
+		strategyhttp.RequireAuthWithResolver(resolveUserID, nil, agentPrincipalBridge(ts.runtime)))))
 	t.Cleanup(srv.Close)
 
 	send := func() *http.Response {

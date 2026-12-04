@@ -58,6 +58,28 @@ func (s *Store) StoreKey(ctx context.Context, userID string, encryptedKey []byte
 	return err
 }
 
+// EnsureKey upserts the user row with the sealed Dora API key. Unlike
+// StoreKey (an update, which silently no-ops on a missing row), EnsureKey
+// inserts the row when the user has never been mirrored, so a
+// bearer-authenticated user can be provisioned with a key on first use.
+// On conflict only api_key is updated; the existing tenant_id and roles
+// are preserved.
+//
+// The insert arm seeds roles with an empty array because
+// agent.users.roles is `not null` with no default; the conflict arm never
+// touches roles.
+func (s *Store) EnsureKey(ctx context.Context, userID, tenantID string, sealedKey []byte) error {
+	if userID == "" {
+		return errors.New("users: empty DoraUserID")
+	}
+	_, err := s.pool.Exec(ctx, `
+		insert into agent.users (dora_user_id, tenant_id, roles, api_key)
+		values ($1, $2, '{}'::text[], $3)
+		on conflict (dora_user_id) do update set api_key = excluded.api_key`,
+		userID, tenantID, sealedKey)
+	return err
+}
+
 // GetEncryptedKey returns the stored encrypted Dora API key for the
 // user. Returns a nil slice if no key has been stored.
 func (s *Store) GetEncryptedKey(ctx context.Context, userID string) (encryptedKey []byte, err error) {

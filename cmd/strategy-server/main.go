@@ -24,6 +24,8 @@ import (
 	"github.com/dora-network/bond-trading-strategies/cors"
 	agentconfig "github.com/dora-network/bond-trading-strategies/internal/agent/config"
 	agenthttpapi "github.com/dora-network/bond-trading-strategies/internal/agent/httpapi"
+	agentsecrets "github.com/dora-network/bond-trading-strategies/internal/agent/secrets"
+	agentusers "github.com/dora-network/bond-trading-strategies/internal/agent/users"
 	agentwiring "github.com/dora-network/bond-trading-strategies/internal/agent/wiring"
 	"github.com/dora-network/bond-trading-strategies/notifications"
 	"github.com/dora-network/bond-trading-strategies/notifications/orderupdates"
@@ -244,6 +246,27 @@ func main() {
 
 	candleReg := newCandleRegistry(*wsURL, *apiKey)
 
+	// Bearer-to-apikey substitution: provision/lookup the user's DORA
+	// API key in the auth middleware so bearer-authenticated requests
+	// reach strategy runs and backtests with a usable key. ENCRYPTION_KEY
+	// is mandatory for this server — the agent wiring below already
+	// refuses to start without a 32-byte key (it seals provider
+	// credentials and enables crash recovery) — so the same requirement
+	// applies here and is enforced up front with a clear message.
+	if len(encryptionKey) != 32 {
+		slog.Error("ENCRYPTION_KEY must be set to a 32-byte hex key (64 hex chars); " +
+			"bearer requests cannot be upgraded to API keys without it")
+		os.Exit(1)
+	}
+	usersStore, err := agentusers.New(ctx, pool)
+	if err != nil {
+		slog.Error("open users store for key provisioner", "error", err)
+		os.Exit(1)
+	}
+	keyProvisioner := strategyhttp.NewKeyProvisioner(
+		strategyhttp.NewDORAClient(), usersStore, agentsecrets.NewSealer(encryptionKey),
+	)
+
 	handlerImpl := strategyhttp.NewHandler(
 		service,
 		strategyhttp.WithRunStore(runStore),
@@ -267,6 +290,7 @@ func main() {
 		strategyhttp.WithMomentumCandleStore(newMRCandleStore(pool)),
 		strategyhttp.WithLogger(log),
 		strategyhttp.WithEncryptionKey(encryptionKey),
+		strategyhttp.WithKeyProvisioner(keyProvisioner),
 		strategyhttp.WithNotifier(notifier),
 		strategyhttp.WithOrderUpdatesManager(orderUpdatesManager),
 	)
@@ -365,7 +389,7 @@ func main() {
 	// allowed. Wrap the agent subtree with the same CORS middleware
 	// (when configured) so OPTIONS preflights return 204 with the
 	// right Allow-* headers before requireAuth rejects them.
-	agentHandler := strategyhttp.RequireAuth(agentPrincipalBridge(agentRuntime))
+	agentHandler := strategyhttp.RequireAuth(keyProvisioner, agentPrincipalBridge(agentRuntime))
 	if *corsAllowedOrigins != "" {
 		agentHandler = cors.New(*corsAllowedOrigins)(agentHandler)
 	}

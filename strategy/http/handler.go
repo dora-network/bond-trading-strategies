@@ -108,6 +108,7 @@ type Handler struct {
 	notifier          notifications.Notifier
 	orderUpdates      orderUpdatesManager // nil disables the order-update feature
 	encryptionKey     []byte              // 32-byte AES-256 key for encrypting API keys at rest
+	keyProvisioner    KeyProvisioner      // nil disables bearer-to-apikey substitution
 	mux               *http.ServeMux
 	authedMux         http.Handler
 	mu                sync.RWMutex
@@ -562,7 +563,7 @@ func NewHandler(service strategycore.Service, opts ...func(*Handler)) http.Handl
 	h.mux.HandleFunc("/v1/runs", h.handleRuns)
 	h.mux.HandleFunc("/v1/runs/", h.handleRunByID)
 	h.mux.HandleFunc("/v1/openapi", h.handleOpenAPI)
-	h.authedMux = requireAuth(h.resolveDORAUserID, h.mux)
+	h.authedMux = requireAuth(h.resolveDORAUserID, h.keyProvisioner, h.mux)
 	return h
 }
 
@@ -749,6 +750,15 @@ func WithDORAClient(client doraClient) func(*Handler) {
 func WithEncryptionKey(key []byte) func(*Handler) {
 	return func(h *Handler) {
 		h.encryptionKey = key
+	}
+}
+
+// WithKeyProvisioner enables bearer-to-apikey substitution in the auth
+// middleware. nil (the default) keeps bearer requests passing through
+// with their token untouched.
+func WithKeyProvisioner(p KeyProvisioner) func(*Handler) {
+	return func(h *Handler) {
+		h.keyProvisioner = p
 	}
 }
 

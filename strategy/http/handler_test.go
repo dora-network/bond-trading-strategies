@@ -4114,3 +4114,84 @@ func TestCreateBacktestRequiresAPIKeyForAssetLookup(t *testing.T) {
 	require.True(t, ok, "captured strategy must be mean_reversion, got %T", captured)
 	assert.True(t, mr.HasMarketAPIClient(), "backtest must run with the caller's API key, not a nil client")
 }
+
+// TestHandlerCreateRunBearerUsesProvisionedKey is the end-to-end proof of
+// the bearer→API-key substitution: a bearer-authenticated createRun request
+// is upgraded to the user's DORA API key before the run starts, so the
+// strategy the service receives carries that key and the run persists it
+// (sealed) for restart recovery.
+func TestHandlerCreateRunBearerUsesProvisionedKey(t *testing.T) {
+	t.Parallel()
+
+	runID := uuid.Must(uuid.NewV7())
+	var captured strategycore.Strategy
+	svc := &strategyfakes.FakeService{
+		RunStrategyStub: func(_ context.Context, s strategycore.Strategy) (uuid.UUID, error) {
+			captured = s
+			return runID, nil
+		},
+	}
+	// No stored key: the middleware must provision a fresh one.
+	provisioner := &fakeProvisioner{provisionKey: "fresh-key"}
+	store := &memoryRunStore{}
+	encKey := make([]byte, 32)
+	_, err := rand.Read(encKey)
+	require.NoError(t, err)
+
+	handler := strategyhttp.NewHandler(
+		svc,
+		strategyhttp.WithDORAClient(doraClientFunc{
+			getUserID: func(context.Context) (string, string, error) {
+				return "user-1", "tenant-A", nil
+			},
+		}),
+		strategyhttp.WithTradesHistoryStore(nil),
+		strategyhttp.WithRunStore(store),
+		strategyhttp.WithEncryptionKey(encKey),
+		strategyhttp.WithKeyProvisioner(provisioner),
+	)
+
+	body := map[string]any{
+		"strategy_type": "mean_reversion",
+		"config": map[string]any{
+			"lookback_window": 20,
+			"entry_z_score":   2.0,
+			"exit_z_score":    0.5,
+			"order_book_id":   uuid.Must(uuid.NewV7()).String(),
+			"tenor":           "10Y",
+			"initial_balance": 5.5,
+			"leverage":        2.0,
+		},
+	}
+	payload, err := json.Marshal(body)
+	require.NoError(t, err)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/v1/runs", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer tok-1")
+	handler.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusCreated, rec.Code, "bearer createRun must succeed: %s", rec.Body.String())
+
+	assert.Equal(t, 1, provisioner.storedCalls, "stored key must be checked once")
+	assert.Equal(t, 1, provisioner.provisionCalls, "a fresh key must be provisioned when none is stored")
+
+	// The strategy handed to the service carries the substituted key:
+	// applyUserAPIKey only wires a market client for a non-empty key.
+	require.NotNil(t, captured)
+	if u, ok := captured.(interface{ Unwrap() strategycore.Strategy }); ok {
+		captured = u.Unwrap()
+	}
+	mr, ok := captured.(*meanreversion.Strategy)
+	require.True(t, ok, "captured strategy must be mean_reversion, got %T", captured)
+	assert.True(t, mr.HasMarketAPIClient(), "strategy must run with the provisioned key, not a nil client")
+
+	// The persisted run seals the same key, so the substitution reached
+	// createRun and not just the middleware.
+	saved, err := store.LookupRunByID(context.Background(), runID)
+	require.NoError(t, err)
+	require.NotNil(t, saved, "run must be persisted")
+	require.NotEmpty(t, saved.EncryptedAPIKey, "the substituted key must be sealed into the run")
+	decrypted, err := secrets.Decrypt(saved.EncryptedAPIKey, encKey)
+	require.NoError(t, err)
+	assert.Equal(t, "fresh-key", string(decrypted), "the strategy must receive the provisioned key")
+}
