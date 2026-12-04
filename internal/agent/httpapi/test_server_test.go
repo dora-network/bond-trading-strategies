@@ -77,7 +77,7 @@ func newTestServer(t *testing.T) *testServer {
 		t.Fatalf("agent wiring: %v", err)
 	}
 
-	handler := strategyhttp.RequireAuth(agentPrincipalBridge(rt))
+	handler := strategyhttp.RequireAuth(nil, agentPrincipalBridge(rt))
 	srv := httptest.NewServer(handler)
 	t.Cleanup(func() {
 		srv.Close()
@@ -127,7 +127,7 @@ func newTestServerWithAuthResolver(
 		t.Fatalf("agent wiring: %v", err)
 	}
 
-	handler := strategyhttp.RequireAuthWithResolver(resolveUserID, agentPrincipalBridge(rt))
+	handler := strategyhttp.RequireAuthWithResolver(resolveUserID, nil, agentPrincipalBridge(rt))
 	srv := httptest.NewServer(handler)
 	t.Cleanup(func() {
 		srv.Close()
