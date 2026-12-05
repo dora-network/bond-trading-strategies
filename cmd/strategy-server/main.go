@@ -475,8 +475,8 @@ func (r notificationsRouter) ServeHTTP(w http.ResponseWriter, req *http.Request)
 	}
 	// Populate the request context with credentials so the WebSocket
 	// handler's ResolveUserID callback can read them via
-	// authctx.AuthInfoFromContext. The Authorization header takes
-	// precedence; the x-api-key query parameter is a fallback for
+	// authctx.AuthInfoFromContext. Precedence: Authorization header >
+	// ?x-api-key= > ?token=. The query parameters are fallbacks for
 	// clients that cannot set request headers on the WS handshake.
 	// tenant-id is optional: it's forwarded to DORA when present on
 	// the request header, otherwise omitted. DORA decides downstream
@@ -486,6 +486,11 @@ func (r notificationsRouter) ServeHTTP(w http.ResponseWriter, req *http.Request)
 		ctx = newCtx
 	} else if key := req.URL.Query().Get("x-api-key"); key != "" {
 		ctx = authctx.WithAuthInfo(ctx, authctx.AuthInfo{APIKey: key, TenantID: tenantIDFromRequest(req)})
+	} else if tok := req.URL.Query().Get("token"); tok != "" {
+		// Browsers cannot set the Authorization header on a WebSocket
+		// handshake, so the session JWT travels as ?token=. GetUserID
+		// validates it against DORA /v1/user/self directly.
+		ctx = authctx.WithAuthInfo(ctx, authctx.AuthInfo{BearerToken: tok, TenantID: tenantIDFromRequest(req)})
 	}
 	r.sub.ServeHTTP(w, req.WithContext(ctx))
 }

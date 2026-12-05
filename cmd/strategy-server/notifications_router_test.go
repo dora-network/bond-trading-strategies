@@ -18,6 +18,7 @@ import (
 type captured struct {
 	hadAuthInfo bool
 	gotAPIKey   string
+	gotBearer   string
 	gotTenant   string
 }
 
@@ -84,6 +85,75 @@ func TestNotificationsRouter_NoCredentialsPassesThrough(t *testing.T) {
 	r := notificationsRouter{fallback: http.NewServeMux(), sub: sub}
 
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/v1/notifications/ws", nil)
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
+
+	require.Equal(t, http.StatusOK, rr.Code)
+	assert.True(t, called)
+}
+
+func TestNotificationsRouter_TokenQueryPopulatesBearer(t *testing.T) {
+	cap := &captured{}
+	sub := http.NewServeMux()
+	sub.HandleFunc("/v1/notifications/ws", func(w http.ResponseWriter, r *http.Request) {
+		if info, ok := authctx.AuthInfoFromContext(r.Context()); ok {
+			cap.hadAuthInfo = true
+			cap.gotBearer = info.BearerToken
+			cap.gotAPIKey = info.APIKey
+			cap.gotTenant = info.TenantID
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	r := notificationsRouter{fallback: http.NewServeMux(), sub: sub}
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/v1/notifications/ws?token=query-jwt", nil)
+	req.Header.Set("tenant-id", "tenant-B")
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
+
+	require.Equal(t, http.StatusOK, rr.Code)
+	assert.True(t, cap.hadAuthInfo)
+	assert.Equal(t, "query-jwt", cap.gotBearer)
+	assert.Empty(t, cap.gotAPIKey)
+	assert.Equal(t, "tenant-B", cap.gotTenant)
+}
+
+func TestNotificationsRouter_APIKeyQueryBeatsTokenQuery(t *testing.T) {
+	cap := &captured{}
+	sub := http.NewServeMux()
+	sub.HandleFunc("/v1/notifications/ws", func(w http.ResponseWriter, r *http.Request) {
+		if info, ok := authctx.AuthInfoFromContext(r.Context()); ok {
+			cap.hadAuthInfo = true
+			cap.gotBearer = info.BearerToken
+			cap.gotAPIKey = info.APIKey
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	r := notificationsRouter{fallback: http.NewServeMux(), sub: sub}
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/v1/notifications/ws?x-api-key=query-key&token=query-jwt", nil)
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
+
+	require.Equal(t, http.StatusOK, rr.Code)
+	assert.True(t, cap.hadAuthInfo)
+	assert.Equal(t, "query-key", cap.gotAPIKey)
+	assert.Empty(t, cap.gotBearer)
+}
+
+func TestNotificationsRouter_EmptyTokenIgnored(t *testing.T) {
+	called := false
+	sub := http.NewServeMux()
+	sub.HandleFunc("/v1/notifications/ws", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := authctx.AuthInfoFromContext(r.Context()); ok {
+			t.Errorf("expected no auth info in context")
+		}
+		called = true
+		w.WriteHeader(http.StatusOK)
+	})
+	r := notificationsRouter{fallback: http.NewServeMux(), sub: sub}
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/v1/notifications/ws?token=", nil)
 	rr := httptest.NewRecorder()
 	r.ServeHTTP(rr, req)
 
