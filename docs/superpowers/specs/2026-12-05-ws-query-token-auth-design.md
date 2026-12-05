@@ -102,3 +102,19 @@ scope (YAGNI, would touch the frontend).
 - Candle-stream read-limit storm (`websocket: message too big`, separate issue
   drowning the prod log group; needs a `SetReadLimit` bump on the ingest
   client).
+
+## Follow-up (2026-12-05): tenant-id query fallback
+
+Post-deploy verification showed a second browser-WS gap: DORA resolves the
+Firebase project — and therefore the JWT issuer/audience — **per tenant**
+(monorepo `auth.FirebaseProjectIDForTenant`, tenant from the `Tenant-Id`
+header or `tenant-id` query parameter). A tenant-scoped token therefore fails
+`/v1/user/self` validation with `invalid audience / invalid issuer` when no
+tenant accompanies it. Browsers cannot set headers on a WS handshake, so the
+`?token=` path alone is not enough for tenants with a Firebase project
+override.
+
+`tenantIDFromRequest` now falls back from the `tenant-id` header to the
+`tenant-id` query parameter (the same fallback DORA accepts inbound), for all
+three credential branches. Header still wins when both are present. Browser
+clients connect with `?token=<jwt>&tenant-id=<id>`.
