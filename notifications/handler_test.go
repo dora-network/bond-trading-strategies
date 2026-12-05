@@ -1,8 +1,12 @@
 package notifications_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -205,4 +209,49 @@ func TestHandler_AcceptsInsecureSkipVerify(t *testing.T) {
 	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: header})
 	require.NoError(t, err)
 	defer conn.Close(websocket.StatusNormalClosure, "")
+}
+
+func TestHandler_WarnLogAndBodyOnMissingCredentials(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+	bus := notifications.NewBus(&captureLog{}, notifications.NewHub())
+	h := notifications.NewHandler(bus, func(_ context.Context) (string, error) {
+		return "user-1", nil
+	}, notifications.WithHandlerLogger(log))
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/v1/notifications/ws", nil)
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Contains(t, string(body), "missing or unsupported credentials")
+	assert.Contains(t, buf.String(), "ws auth failed")
+}
+
+func TestHandler_WarnLogOnResolveUserFailure(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+	bus := notifications.NewBus(&captureLog{}, notifications.NewHub())
+	h := notifications.NewHandler(bus, func(_ context.Context) (string, error) {
+		return "", errors.New("dora rejected credential")
+	}, notifications.WithHandlerLogger(log))
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/v1/notifications/ws", nil)
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer some-jwt")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	assert.Contains(t, buf.String(), "ws auth failed")
+	assert.Contains(t, buf.String(), "dora rejected credential")
 }

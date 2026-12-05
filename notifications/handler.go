@@ -56,12 +56,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if _, ok := authctx.AuthInfoFromContext(r.Context()); !ok {
 		authHeader := r.Header.Get("Authorization")
 		if !strings.HasPrefix(authHeader, "ApiKey ") && !strings.HasPrefix(authHeader, "Bearer ") {
-			http.Error(w, "missing or unsupported Authorization header", http.StatusUnauthorized)
+			h.log.Warn("ws auth failed", "reason", "missing or unsupported credentials", "remote", r.RemoteAddr)
+			http.Error(w, "missing or unsupported credentials", http.StatusUnauthorized)
 			return
 		}
 	}
 	userID, err := h.resolveUser(r.Context())
 	if err != nil {
+		h.log.Warn("ws auth failed", "err", err, "remote", r.RemoteAddr)
 		http.Error(w, "unauthorised", http.StatusUnauthorized)
 		return
 	}
