@@ -478,9 +478,12 @@ func (r notificationsRouter) ServeHTTP(w http.ResponseWriter, req *http.Request)
 	// authctx.AuthInfoFromContext. Precedence: Authorization header >
 	// ?x-api-key= > ?token=. The query parameters are fallbacks for
 	// clients that cannot set request headers on the WS handshake.
-	// tenant-id is optional: it's forwarded to DORA when present on
-	// the request header, otherwise omitted. DORA decides downstream
-	// whether a call without a tenant succeeds.
+	// tenant-id is optional: taken from the request header or, failing
+	// that, the tenant-id query parameter (browsers cannot set headers
+	// on the WS handshake). DORA resolves the Firebase project — and
+	// thus the JWT issuer/audience — per tenant, so tenant-scoped tokens
+	// fail validation without it. Forwarded to DORA when present,
+	// otherwise omitted.
 	ctx := req.Context()
 	if newCtx, ok := authContextFromHeader(ctx, req.Header.Get("Authorization"), tenantIDFromRequest(req)); ok {
 		ctx = newCtx
@@ -495,11 +498,15 @@ func (r notificationsRouter) ServeHTTP(w http.ResponseWriter, req *http.Request)
 	r.sub.ServeHTTP(w, req.WithContext(ctx))
 }
 
-// tenantIDFromRequest returns the tenant-id header value (trimmed) when set,
-// or "" when absent. The WS router treats an empty header as "no tenant
-// configured for this call".
+// tenantIDFromRequest returns the request's tenant id: the tenant-id
+// header when set, else the tenant-id query parameter (the same fallback
+// DORA itself accepts). Empty when neither is present; the WS router then
+// treats the call as having no tenant configured.
 func tenantIDFromRequest(req *http.Request) string {
-	return strings.TrimSpace(req.Header.Get(strategyhttp.TenantIDHeader))
+	if v := strings.TrimSpace(req.Header.Get(strategyhttp.TenantIDHeader)); v != "" {
+		return v
+	}
+	return strings.TrimSpace(req.URL.Query().Get("tenant-id"))
 }
 
 // authContextFromHeader returns a context that carries the credentials
