@@ -236,3 +236,51 @@ func TestNotificationsRouter_CORSRejectsDisallowedOrigin(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, rr.Code)
 	assert.Empty(t, rr.Header().Get("Access-Control-Allow-Origin"))
 }
+
+func TestNotificationsRouter_TenantIDQueryFallback(t *testing.T) {
+	cap := &captured{}
+	sub := http.NewServeMux()
+	sub.HandleFunc("/v1/notifications/ws", func(w http.ResponseWriter, r *http.Request) {
+		if info, ok := authctx.AuthInfoFromContext(r.Context()); ok {
+			cap.hadAuthInfo = true
+			cap.gotBearer = info.BearerToken
+			cap.gotTenant = info.TenantID
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	r := notificationsRouter{fallback: http.NewServeMux(), sub: sub}
+
+	// Browsers cannot set the tenant-id header on a WS handshake either;
+	// the tenant travels as a query parameter, the same fallback DORA
+	// itself accepts (monorepo auth.GetTenantFromQueryOrHeader).
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/v1/notifications/ws?token=query-jwt&tenant-id=tenant-Q", nil)
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
+
+	require.Equal(t, http.StatusOK, rr.Code)
+	assert.True(t, cap.hadAuthInfo)
+	assert.Equal(t, "query-jwt", cap.gotBearer)
+	assert.Equal(t, "tenant-Q", cap.gotTenant)
+}
+
+func TestNotificationsRouter_TenantIDHeaderBeatsQuery(t *testing.T) {
+	cap := &captured{}
+	sub := http.NewServeMux()
+	sub.HandleFunc("/v1/notifications/ws", func(w http.ResponseWriter, r *http.Request) {
+		if info, ok := authctx.AuthInfoFromContext(r.Context()); ok {
+			cap.hadAuthInfo = true
+			cap.gotTenant = info.TenantID
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	r := notificationsRouter{fallback: http.NewServeMux(), sub: sub}
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/v1/notifications/ws?token=query-jwt&tenant-id=tenant-Q", nil)
+	req.Header.Set("tenant-id", "tenant-H")
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
+
+	require.Equal(t, http.StatusOK, rr.Code)
+	assert.True(t, cap.hadAuthInfo)
+	assert.Equal(t, "tenant-H", cap.gotTenant)
+}
