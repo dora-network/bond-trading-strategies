@@ -2,10 +2,12 @@
 set -euo pipefail
 
 AWS_REGION="${AWS_REGION:-us-east-1}"
+export AWS_REGION
 REPOSITORY="${REPOSITORY:-dora-bond-trading-strategies}"
 PROJECT_NAME="${PROJECT_NAME:-dora-bond-trading}"
 ENVIRONMENT="${ENVIRONMENT:-dev}"
 CLUSTER_NAME="${CLUSTER_NAME:-dora-${ENVIRONMENT}}"
+IAM_ROLE_SUFFIX="${IAM_ROLE_SUFFIX:-}"
 STRATEGY_SERVICE_NAME="${STRATEGY_SERVICE_NAME:-${PROJECT_NAME}-strategy-${ENVIRONMENT}}"
 PRICE_DAEMON_SERVICE_NAME="${PRICE_DAEMON_SERVICE_NAME:-${PROJECT_NAME}-price-daemon-${ENVIRONMENT}}"
 WS_URL="${WS_URL:-wss://${ENVIRONMENT}.dora.co}"
@@ -203,8 +205,8 @@ require_env IMAGE_TAG
 ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
 ECR_REGISTRY="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
 IMAGE_URI="${ECR_REGISTRY}/${REPOSITORY}:${IMAGE_TAG}"
-EXECUTION_ROLE_ARN="arn:aws:iam::${ACCOUNT_ID}:role/${PROJECT_NAME}-${ENVIRONMENT}-ecs-execution-role"
-TASK_ROLE_ARN="arn:aws:iam::${ACCOUNT_ID}:role/${PROJECT_NAME}-${ENVIRONMENT}-ecs-task-role"
+EXECUTION_ROLE_ARN="arn:aws:iam::${ACCOUNT_ID}:role/${PROJECT_NAME}-${ENVIRONMENT}${IAM_ROLE_SUFFIX}-ecs-execution-role"
+TASK_ROLE_ARN="arn:aws:iam::${ACCOUNT_ID}:role/${PROJECT_NAME}-${ENVIRONMENT}${IAM_ROLE_SUFFIX}-ecs-task-role"
 
 DATABASE_URL_SECRET_NAME="${PROJECT_NAME}/${ENVIRONMENT}/database-url"
 DORA_API_KEY_SECRET_NAME="${PROJECT_NAME}/${ENVIRONMENT}/dora-api-key"
@@ -243,6 +245,7 @@ strategy_containers="$(
     --arg dora_base_url "$DORA_BASE_URL" \
     --arg cors_allowed_origins "$CORS_ALLOWED_ORIGINS" \
     --arg environment "$ENVIRONMENT" \
+    --arg region "$AWS_REGION" \
     '[{
 			name: "strategy-server",
 			image: $image,
@@ -281,7 +284,7 @@ strategy_containers="$(
 				logDriver: "awslogs",
 				options: {
 					"awslogs-group": "/ecs/dora-bond-trading-strategy-\($environment)",
-					"awslogs-region": "us-east-1",
+					"awslogs-region": "\($region)",
 					"awslogs-stream-prefix": "ecs"
 				}
 			}
@@ -296,6 +299,7 @@ price_daemon_containers="$(
     --arg ws_url "$WS_URL" \
     --arg dora_base_url "$DORA_BASE_URL" \
     --arg environment "$ENVIRONMENT" \
+    --arg region "$AWS_REGION" \
     '[{
 			name: "price-daemon",
 			image: $image,
@@ -328,7 +332,7 @@ price_daemon_containers="$(
 				logDriver: "awslogs",
 				options: {
 					"awslogs-group": "/ecs/dora-bond-trading-price-daemon-\($environment)",
-					"awslogs-region": "us-east-1",
+					"awslogs-region": "\($region)",
 					"awslogs-stream-prefix": "ecs"
 				}
 			}
@@ -340,6 +344,7 @@ migrate_containers="$(
     --arg image "$IMAGE_URI" \
     --arg db "$DATABASE_URL_SECRET_ARN" \
     --arg environment "$ENVIRONMENT" \
+    --arg region "$AWS_REGION" \
     '[{
 			name: "migrate",
 			image: $image,
@@ -354,7 +359,7 @@ migrate_containers="$(
 				logDriver: "awslogs",
 				options: {
 					"awslogs-group": "/ecs/dora-bond-trading-migrate-\($environment)",
-					"awslogs-region": "us-east-1",
+					"awslogs-region": "\($region)",
 					"awslogs-stream-prefix": "migrate"
 				}
 			}
