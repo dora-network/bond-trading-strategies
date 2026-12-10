@@ -84,10 +84,12 @@ aws ecs describe-services --cluster "$EU_CLUSTER" --region eu-west-1 \
   --query 'services[].{name:serviceName,desired:desiredCount}' --output table
 
 # 1. Stop ALL writers: us services AND the eu Phase-1 services (throwaway DB)
-aws ecs update-service --cluster "$USE1_CLUSTER" --region us-east-1 \
-  --services dora-bond-trading-strategy-${ENV} dora-bond-trading-price-daemon-${ENV} --desired-count 0
-aws ecs update-service --cluster "$EU_CLUSTER" --region eu-west-1 \
-  --services dora-bond-trading-strategy-${ENV} dora-bond-trading-price-daemon-${ENV} --desired-count 0
+for service in "dora-bond-trading-strategy-${ENV}" "dora-bond-trading-price-daemon-${ENV}"; do
+  aws ecs update-service --cluster "$USE1_CLUSTER" --region us-east-1 \
+    --service "$service" --desired-count 0 || exit 1
+  aws ecs update-service --cluster "$EU_CLUSTER" --region eu-west-1 \
+    --service "$service" --desired-count 0 || exit 1
+done
 # dev also: mcp-server services in both clusters.
 
 # 2. Confirm replication fully caught up, then drop the subscription
