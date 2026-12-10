@@ -39,9 +39,14 @@ if ! aws ecr describe-repositories --repository-names "$REPOSITORY" >/dev/null 2
 fi
 
 if aws ecr describe-images --repository-name "$REPOSITORY" --image-ids imageTag="$IMAGE_TAG" >/dev/null 2>&1; then
-	echo "ECR tag ${REPOSITORY}:${IMAGE_TAG} already exists; skipping build/push."
-	echo "IMAGE_URI=${IMAGE_URI}"
-	exit 0
+	# Only skip when the eu-west-1 registry already has the tag too; otherwise the
+	# transition build still has to push the same SHA-tagged image to both registries.
+	if [[ -z "${EU_REGISTRY:-}" ]] ||
+		aws ecr describe-images --region eu-west-1 --repository-name "$REPOSITORY" --image-ids imageTag="$IMAGE_TAG" >/dev/null 2>&1; then
+		echo "ECR tag ${REPOSITORY}:${IMAGE_TAG} already exists; skipping build/push."
+		echo "IMAGE_URI=${IMAGE_URI}"
+		exit 0
+	fi
 fi
 
 aws ecr get-login-password --region "$AWS_REGION" |
@@ -57,5 +62,15 @@ docker build \
 	.
 
 docker push "$IMAGE_URI"
+
+# During the eu-west-1 transition the same SHA-tagged image is pushed to both registries.
+if [[ -n "${EU_REGISTRY:-}" ]]; then
+	aws ecr get-login-password --region eu-west-1 |
+		docker login --username AWS --password-stdin "$EU_REGISTRY" >/dev/null
+
+	EU_IMAGE_URI="${EU_REGISTRY}/${REPOSITORY}:${IMAGE_TAG}"
+	docker tag "$IMAGE_URI" "$EU_IMAGE_URI"
+	docker push "$EU_IMAGE_URI"
+fi
 
 echo "IMAGE_URI=${IMAGE_URI}"
