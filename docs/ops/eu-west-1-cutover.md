@@ -156,7 +156,7 @@ aws ecs update-service --cluster "$USE1_CLUSTER" --region us-east-1 \
 ```
 
 - Restore the eu `database-url` secret to the throwaway value only if eu must serve again.
-- DNS: recreate the us record / flip the eu canonical count back to 0 (reverse of section 7).
+- DNS: set `bond_trading_dns_switched_to_eu = false` for `${ENV}` in the us root and apply it to restore the canonical alias target to the us ALB.
 - Data written to the eu target after cutover is NOT in us — keep the verification window
   tight. The full-runbook rehearsal in dev (run it **twice** if the first pass finds
   rough edges) is what makes this path rare.
