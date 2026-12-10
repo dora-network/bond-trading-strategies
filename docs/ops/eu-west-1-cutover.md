@@ -97,9 +97,9 @@ psql "$EU_TARGET_DSN" -c "DROP SUBSCRIPTION bt_migration;"
 # 3. Rebase sequences (logical replication does not replicate them)
 scripts/migration/fix-sequences.sh "$EU_TARGET_DSN"
 
-# 4. Point the eu db-url secret at the target instance
-aws secretsmanager put-secret-value --secret-id "dora-bond-trading/${ENV}/database-url" \
-  --secret-string "$EU_TARGET_DSN" --region eu-west-1
+# 4. (dev only — Phase-1 throwaway era) Point the eu db-url secret at the target
+# instance. staging/prod: the eu root's secret already targets the twin instance;
+# VERIFY it resolves + authenticates in pre-flight instead of rewriting it.
 
 # 5. Start eu services at the recorded counts
 aws ecs update-service --cluster "$EU_CLUSTER" --region eu-west-1 \
@@ -120,20 +120,20 @@ window is the verification window.
 
 **STOP** → roll back (section 9) if services crashloop, data is missing, or orders fail.
 
-## 7. DNS flip (CRITICAL ordering)
+## 7. DNS flip (alias-target flip, per tf-infra #133)
 
-The us-east-1 env root still OWNS `aws_route53_record.bond_trading_strategy`
-(`strategy-${ENV}.dora.co`) in the shared `dora.co` zone; the eu root's
-`bond_trading_strategy_canonical` record is `count = 0`. One coordinated tf change:
+The us root KEEPS `aws_route53_record.bond_trading_strategy`
+(`strategy-${ENV}.dora.co`); a per-env `bond_trading_dns_switched_to_eu` toggle
+flips its alias target us-ALB → eu-ALB as a single in-place Route53 update
+(atomic, no gap, no cross-root ordering — the delete/create handoff this section
+used to describe was replaced). Dev defaulted to true in #133; staging/prod default
+false:
 
-1. Lower the record TTL to 60 in the us root, apply, and let the old TTL expire.
-2. In the us root (`environments/${ENV}/bond_trading.tf`): remove/null the
-   `aws_route53_record.bond_trading_strategy` resource. Apply the **us root first** —
-   the record name must be free before eu creates it.
-3. In the eu root (`environments/${ENV}-eu`): flip
-   `aws_route53_record.bond_trading_strategy_canonical` count `0 → 1`
-   (dev: also `bond_trading_mcp_canonical`). Apply the **eu root second**.
-4. Confirm `dig strategy-${ENV}.dora.co` resolves to the eu ALB and the API answers.
+1. One-line PR in tf-infra: `bond_trading_dns_switched_to_eu = true` for ${ENV}
+   (`terraform/environments/${ENV}/variables.tf`).
+2. Merge — the staging root auto-applies (dev/prod paths as usual).
+3. Confirm `dig strategy-${ENV}.dora.co` resolves to eu-west-1 IPs and the API
+   answers. Rollback = flip the toggle back.
 
 ## 8. Post-cutover CI
 
@@ -158,6 +158,32 @@ aws ecs update-service --cluster "$USE1_CLUSTER" --region us-east-1 \
 - Data written to the eu target after cutover is NOT in us — keep the verification window
   tight. The full-runbook rehearsal in dev (run it **twice** if the first pass finds
   rough edges) is what makes this path rare.
+
+## 9b. Dev rehearsal findings (2026-12-09, first pass)
+
+Rough edges found by the first full run — fix or account for these on repeat:
+
+1. **Sequence fix must schema-qualify AND cast**: the first inline attempt
+   (`setval('audit_log_id_seq')`) failed for the shared dev DB's `agent`
+   schema. The repo's fix-sequences.sh already emits qualified names; an
+   explicit `::regclass` cast is now added for robustness.
+2. **PK audit caught `agent.safety_order_counter`** (no PK): remediate with
+   `ALTER TABLE agent.safety_order_counter REPLICA IDENTITY FULL;` BEFORE the
+   publication.
+3. **Schema parity**: the eu target only has the tables its own tern
+   migrations create; the us dev DB has more (agent schema + extras). Rebuild
+   the eu schema from `pg_dump --schema-only --no-owner --no-privileges`
+   before subscribing. Requires a **PostgreSQL 18 client** on the bastion
+   (`sudo yum swap -y postgresql16 postgresql18` after adding the pgdg repo).
+4. **Sync completion signal**: do NOT infer completion from one big table's
+   row count — `trades_history` was still mid-COPY when the subscription was
+   dropped and had to be restored with a data-only
+   `pg_dump --data-only --table=… | psql` pipe (source is frozen at that
+   point, so it is consistent). Wait for `pg_subscription_rel.relstate =
+   'ready'` on ALL tables. Bastion disk is too small for dump files — pipe.
+5. **dora-agent shares the dev DB** (`agent` schema replicated along). Any
+   other service pointing at the us dev database must be repointed at cutover
+   or it keeps writing us.
 
 ## 10. Decommission pointers (post burn-in — default one week after prod cutover)
 
