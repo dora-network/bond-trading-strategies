@@ -90,8 +90,6 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || github.ref_name == 'development' || github.ref_name == 'main' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     environment: ${{ github.event_name == 'workflow_dispatch' && inputs.environment || (github.ref_name == 'main' && 'staging' || (startsWith(github.ref, 'refs/tags/') && 'prod' || 'dev')) }}
-    # Non-blocking until the eu-west-1 stack is applied and Phase-1 verification passes; flip to required + remove when eu is live.
-    continue-on-error: true
     env:
       AWS_REGION: eu-west-1
       # env context is not available in a job-level env block, so the
