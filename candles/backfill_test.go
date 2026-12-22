@@ -25,6 +25,7 @@ func TestBackfillThenStream(t *testing.T) {
 	start := time.Now().UTC().Truncate(time.Minute).Add(-2010 * time.Minute)
 	store := &candlesfakes.FakeCandleStore{}
 	store.GetLastTimestampReturns(&start, nil)
+	offset := time.FixedZone("UTC+2", 2*60*60)
 	cursor := start
 	pages := 0
 	var mu sync.Mutex
@@ -45,7 +46,7 @@ func TestBackfillThenStream(t *testing.T) {
 			pages++
 			data := []candles.Candle{}
 			if pages != 2 { // empty windows must not terminate the backfill
-				data = append(data, candles.Candle{OrderBookID: "book", StartTimestamp: cursor})
+				data = append(data, candles.Candle{OrderBookID: "book", StartTimestamp: cursor.In(offset)})
 			}
 			cursor = end
 			assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"data": data}))
@@ -59,8 +60,8 @@ func TestBackfillThenStream(t *testing.T) {
 				return
 			}
 			defer func() { _ = c.CloseNow() }()
-			live := candles.Candle{OrderBookID: "book", StartTimestamp: cursor}
-			msg, err := json.Marshal([]candles.StreamCandlesEntry{{Time: cursor, Val: live}})
+			live := candles.Candle{OrderBookID: "book", StartTimestamp: cursor.In(offset)}
+			msg, err := json.Marshal([]candles.StreamCandlesEntry{{Time: cursor.In(offset), Val: live}})
 			assert.NoError(t, err)
 			assert.NoError(t, c.Write(r.Context(), websocket.MessageText, msg))
 			_ = c.Close(websocket.StatusNormalClosure, "done")
@@ -79,8 +80,13 @@ func TestBackfillThenStream(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	require.Equal(t, pages, store.SaveCandlesCallCount())
-	_, batch := store.SaveCandlesArgsForCall(0)
-	require.Equal(t, start, batch[0].Val.StartTimestamp)
+	for _, idx := range []int{0, pages - 1} {
+		_, batch := store.SaveCandlesArgsForCall(idx)
+		assert.Equal(t, time.UTC, batch[0].Val.StartTimestamp.Location())
+		assert.Equal(t, time.UTC, batch[0].Time.Location())
+	}
+	_, first := store.SaveCandlesArgsForCall(0)
+	require.Equal(t, start, first[0].Val.StartTimestamp)
 }
 
 func TestBackfillConcurrency(t *testing.T) {
@@ -124,6 +130,43 @@ func TestBackfillRetriesFromCommittedPage(t *testing.T) {
 	require.NoError(t, err)
 	require.ErrorIs(t, h.StreamSingle(t.Context(), "book"), assert.AnError)
 	require.ErrorIs(t, h.StreamSingle(t.Context(), "book"), context.DeadlineExceeded)
-	assert.Equal(t, []time.Time{start, last.Add(time.Minute), last}, starts)
+	assert.Equal(t, []time.Time{start, last.Add(time.Minute), last.Add(time.Minute)}, starts)
 	assert.Equal(t, 2, store.SaveCandlesCallCount())
+}
+
+func TestBackfillEmptyWindowCheckpoint(t *testing.T) {
+	t.Parallel()
+	start := time.Now().UTC().Truncate(time.Minute).Add(-1500 * time.Minute)
+	store := &candlesfakes.FakeCandleStore{}
+	store.GetLastTimestampReturns(&start, nil)
+	var starts []time.Time
+	fetch := func(_ context.Context, _ string, from, _ time.Time) ([]candles.Candle, error) {
+		starts = append(starts, from)
+		if from.Equal(start) {
+			return []candles.Candle{}, nil
+		}
+		return nil, assert.AnError
+	}
+	newHandler := func() *candles.Handler {
+		h, err := candles.New(candles.Config{}, store, candles.WithIngestion(fetch, nil))
+		require.NoError(t, err)
+		return h
+	}
+	h := newHandler()
+	next := start.Add(1000 * time.Minute)
+	for _, tc := range []struct {
+		handler *candles.Handler
+		book    string
+		want    []time.Time
+	}{
+		{h, "book", []time.Time{start, next}},
+		{h, "book", []time.Time{next}},
+		{h, "other", []time.Time{start, next}},
+		{newHandler(), "book", []time.Time{start, next}},
+	} {
+		starts = nil
+		require.ErrorIs(t, tc.handler.StreamSingle(t.Context(), tc.book), assert.AnError)
+		assert.Equal(t, tc.want, starts)
+	}
+	assert.Zero(t, store.SaveCandlesCallCount())
 }
