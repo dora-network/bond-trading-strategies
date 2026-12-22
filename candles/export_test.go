@@ -18,10 +18,6 @@ func (h *Handler) ProcessMessage(ctx context.Context, orderBookID string, data [
 	return h.processMessage(ctx, orderBookID, data)
 }
 
-func (h *Handler) StreamSingle(ctx context.Context, orderBookID string) error {
-	return h.streamSingle(ctx, orderBookID)
-}
-
 func (h *Handler) Cfg() Config {
 	return h.cfg
 }

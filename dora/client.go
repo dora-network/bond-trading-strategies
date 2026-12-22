@@ -4,9 +4,16 @@ package dora
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
 
+	"github.com/dora-network/bond-trading-strategies/candles"
 	"github.com/dora-network/dora-client-go/doraclient"
 )
 
@@ -23,6 +30,7 @@ type OrderBookSummary struct {
 
 // Client wraps the generated DORA API client and authenticates with a fixed API key.
 type Client struct {
+	baseURL   string
 	apiClient *doraclient.APIClient
 	apiKey    string
 }
@@ -37,6 +45,7 @@ func NewClient(apiKey, baseURL string) *Client {
 		}}
 	}
 	return &Client{
+		baseURL:   strings.TrimRight(cfg.Servers[0].URL, "/"),
 		apiClient: doraclient.NewAPIClient(cfg),
 		apiKey:    apiKey,
 	}
@@ -91,4 +100,35 @@ func (c *Client) ListOrderBooks(ctx context.Context, status string) ([]OrderBook
 		})
 	}
 	return items, nil
+}
+
+// MinuteCandles reads a half-open window. The generated candle endpoint
+// omits API key authentication, which limits access to older history.
+func (c *Client) MinuteCandles(ctx context.Context, book string, start, end time.Time) ([]candles.Candle, error) {
+	const maxPageBytes = 1 << 20
+	q := url.Values{"start": {start.UTC().Format(time.RFC3339)}, "end": {end.UTC().Format(time.RFC3339)}, "resolution": {"1m"}}
+	endpoint := c.baseURL + "/v1/charts/" + url.PathEscape(book) + "/candle?" + q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", apiKeyPrefix+" "+c.apiKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("fetch candles for %s: %s", book, resp.Status)
+	}
+	var result struct {
+		Data []candles.Candle `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxPageBytes)).Decode(&result); err != nil {
+		return nil, fmt.Errorf("decode candles: %w", err)
+	}
+	if result.Data == nil {
+		return nil, errors.New("missing candle data")
+	}
+	return result.Data, nil
 }

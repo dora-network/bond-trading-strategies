@@ -120,6 +120,7 @@ type Handler struct {
 	store       CandleStore
 	subscribers map[uuid.UUID]chan []StreamCandlesEntry
 	onMessage   func()
+	ingestion   *ingestion
 }
 
 // pushTimeout caps the entire fan-out for one processMessage call.
@@ -163,6 +164,9 @@ func New(cfg Config, store CandleStore, opts ...func(*Handler)) (*Handler, error
 	}
 	for _, opt := range opts {
 		opt(h)
+	}
+	if h.ingestion != nil && cfg.Resolution != Resolution1m {
+		return nil, fmt.Errorf("candle ingestion requires 1m resolution")
 	}
 	return h, nil
 }
@@ -222,15 +226,15 @@ func (h *Handler) Stream(ctx context.Context) error {
 	for _, id := range h.cfg.OrderBookIDs {
 		orderBookID := id // capture loop variable
 		eg.Go(func() error {
-			return h.streamSingle(egCtx, orderBookID)
+			return h.StreamSingle(egCtx, orderBookID)
 		})
 	}
 
 	return eg.Wait()
 }
 
-// streamSingle handles the websocket connection and message loop for a single order book.
-func (h *Handler) streamSingle(ctx context.Context, orderBookID string) error {
+// StreamSingle handles the websocket connection and message loop for a single order book.
+func (h *Handler) StreamSingle(ctx context.Context, orderBookID string) error {
 	lastTimestamp, err := h.store.GetLastTimestamp(ctx, orderBookID)
 	if err != nil {
 		return fmt.Errorf("get last timestamp for %s: %w", orderBookID, err)
@@ -241,6 +245,14 @@ func (h *Handler) streamSingle(ctx context.Context, orderBookID string) error {
 		streamSince = lastTimestamp
 	} else if !h.cfg.Since.IsZero() {
 		streamSince = &h.cfg.Since
+	}
+
+	if h.ingestion != nil && streamSince != nil {
+		live, err := h.backfill(ctx, orderBookID, *streamSince)
+		if err != nil {
+			return err
+		}
+		streamSince = &live
 	}
 
 	wsURL, err := h.buildURL(orderBookID, streamSince)
@@ -268,16 +280,16 @@ func (h *Handler) streamSingle(ctx context.Context, orderBookID string) error {
 			return fmt.Errorf("read %s: %w", orderBookID, err)
 		}
 		if err := h.processMessage(ctx, orderBookID, data); err != nil {
+			if h.ingestion != nil {
+				return fmt.Errorf("ingest %s: %w", orderBookID, err)
+			}
 			slog.Warn("failed to process candle message", "order_book_id", orderBookID, "err", err)
 		}
 	}
 }
 
-// processMessage parses a candle batch and fans it out to every
-// registered subscriber (persistence subscriber in the price-daemon
-// plus any strategy-server subscribers). With SaveCandles batched
-// via pgx.Batch, the push rarely blocks; the timeout is the safety
-// valve for genuine stalls, not the daily driver.
+// processMessage persists daemon updates synchronously so a failed write
+// cannot be skipped by a later update. Strategy handlers fan out as before.
 func (h *Handler) processMessage(ctx context.Context, orderBookID string, data []byte) error {
 	var entries []StreamCandlesEntry
 	if err := json.Unmarshal(data, &entries); err != nil {
@@ -286,6 +298,10 @@ func (h *Handler) processMessage(ctx context.Context, orderBookID string, data [
 
 	if len(entries) == 0 {
 		return nil
+	}
+
+	if h.ingestion != nil {
+		return h.saveBatch(ctx, entries)
 	}
 
 	// Hold the read lock across the entire fan-out so Unsubscribe

@@ -12,7 +12,7 @@
 //	-w, --ws-url                  WebSocket base URL (env WS_URL)
 //	-d, --db-url                  Postgres connection string, required (env DATABASE_URL)
 //	-k, --dora-api-key            DORA API key (env DORA_API_KEY)
-//	-b, --dora-base-url           DORA REST API base URL for order book discovery (env DORA_BASE_URL)
+//	-b, --dora-base-url           DORA REST URL for order books and candles (env DORA_BASE_URL)
 //	-a, --asset-id                Filter stream to a single asset UUID (env ASSET_ID)
 //	-s, --since                   Only stream candles after this RFC3339 timestamp
 //	-r, --reconnect-delay         Delay between reconnect attempts (default 5s)
@@ -53,7 +53,7 @@ func main() {
 	wsURL := flag.StringP("ws-url", "w", envOr("WS_URL", "wss://staging.dora.co"), "WebSocket base URL")
 	dbURL := flag.StringP("db-url", "d", envOr("DATABASE_URL", ""), "Postgres connection string (required)")
 	apiKey := flag.StringP("dora-api-key", "k", envOr("DORA_API_KEY", ""), "DORA API key")
-	doraBaseURL := flag.StringP("dora-base-url", "b", envOr("DORA_BASE_URL", ""), "DORA REST API base URL for order book discovery")
+	doraBaseURL := flag.StringP("dora-base-url", "b", envOr("DORA_BASE_URL", ""), "DORA REST URL for order books and candles")
 	assetID := flag.StringP("asset-id", "a", envOr("ASSET_ID", ""), "Filter to single asset UUID")
 	sinceStr := flag.StringP("since", "s", "", "Only stream candles after this RFC3339 timestamp")
 	reconnectDelay := flag.DurationP("reconnect-delay", "r", 5*time.Second, "Delay between reconnect attempts") //nolint:mnd
@@ -202,40 +202,25 @@ func main() {
 			Since:        since,
 		}
 		candlesStore := candles.NewPGStore(pool)
-		candlesHandler, err := candles.New(candlesCfg, candlesStore, candles.WithMessageHook(func() {
-			checker.markCandleStream(time.Now())
-		}))
+		candlesHandler, err := candles.New(candlesCfg, candlesStore,
+			candles.WithMessageHook(func() { checker.markCandleStream(time.Now()) }),
+			candles.WithIngestion(doraClient.MinuteCandles, func() { checker.markCandleWrite(time.Now()) }),
+		)
 		if err != nil {
 			slog.Error("failed to create candles handler", "err", err)
 			os.Exit(1)
 		}
-		// One global subscriber drains the fan-out into SaveCandles.
-		// Future strategy-server code can subscribe its own chans
-		// to the same handler.
-		candlesStoreSubscriber := candles.NewStoreSubscriber(
-			candlesStore,
-			candlesHandler.Subscribe,
-			candles.WithWriteHook(func() {
-				checker.markCandleWrite(time.Now())
-			}),
-		)
-		candlesDaemon := streams.New(streams.Config{
-			ReconnectDelay: *reconnectDelay,
-		})
-
-		wg.Go(func() {
-			slog.Info("candle store subscriber starting")
-			if err := candlesStoreSubscriber.Start(ctx); err != nil {
-				errCh <- err
-			}
-		})
-
-		wg.Go(func() {
-			slog.Info("candles stream starting", "order_books", orderBookIDs)
-			if err := candlesDaemon.Run(ctx, candlesHandler.Stream); err != nil {
-				errCh <- err
-			}
-		})
+		// A failed backfill should only reconnect that market.
+		candlesDaemon := streams.New(streams.Config{ReconnectDelay: *reconnectDelay})
+		for _, book := range orderBookIDs {
+			wg.Go(func() {
+				if err := candlesDaemon.Run(ctx, func(ctx context.Context) error {
+					return candlesHandler.StreamSingle(ctx, book)
+				}); err != nil && !errors.Is(err, context.Canceled) {
+					errCh <- err
+				}
+			})
+		}
 	}
 
 	go func() {
